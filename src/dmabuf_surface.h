@@ -54,6 +54,19 @@ void dmabuf_surface_clear(struct dmabuf_surface *s);
 
 int dmabuf_surface_push_dmabuf(struct dmabuf_surface *s, const struct dmabuf *buf, dmabuf_release_cb_t release_cb);
 
+struct dmabuf_surface_buffer;
+
+/// Takes a reference to the newest pushed buffer, the one that the next
+/// commit shows, and copies its description into @p dmabuf_out. Returns NULL
+/// if there is none. The buffer and its fds stay valid until
+/// dmabuf_surface_buffer_unref; a producer uses this to re-render its own
+/// last frame, for example after a display rotation.
+struct dmabuf_surface_buffer *dmabuf_surface_ref_newest(struct dmabuf_surface *s, struct dmabuf *dmabuf_out);
+
+/// Drops a reference from dmabuf_surface_ref_newest. NULL is a no-op. The
+/// last reference releases the buffer to its producer on this thread.
+void dmabuf_surface_buffer_unref(struct dmabuf_surface_buffer *buffer);
+
 /// True once the compositor has actually pushed this surface as a KMS layer.
 /// Producers must keep their texture fed until this returns true.
 bool dmabuf_surface_was_presented(struct dmabuf_surface *s);

@@ -198,6 +198,24 @@ struct gl_renderer *flutterpi_get_gl_renderer(struct flutterpi *flutterpi);
 
 void flutterpi_set_pointer_kind(struct flutterpi *flutterpi, enum pointer_kind kind);
 
+/// The clockwise rotation of the view on the display in degrees: 0, 90, 180 or 270.
+int flutterpi_get_rotation(struct flutterpi *flutterpi);
+
+/// True once the engine has read the surface transformation, so that a
+/// rotation change shows at the next frame. False before the first frame and
+/// with a Vulkan engine that lacks Telosnex engine patch 0020.
+bool flutterpi_can_rotate_at_runtime(struct flutterpi *flutterpi);
+
+/// Changes the rotation while the app runs: drawing, touch and mouse input,
+/// the cursor, platform views, and the view size sent to Flutter. The device
+/// pixel ratio does not change. Platform thread only.
+///
+/// @param degrees Clockwise: 0, 90, 180 or 270.
+/// @return 0, EINVAL for another angle, ENOTSUP if the engine does not read
+///         the surface transformation (see flutterpi_can_rotate_at_runtime),
+///         or an error from sending the new metrics.
+int flutterpi_set_rotation(struct flutterpi *flutterpi, int degrees);
+
 void flutterpi_trace_event_instant(struct flutterpi *flutterpi, const char *name);
 
 void flutterpi_trace_event_begin(struct flutterpi *flutterpi, const char *name);

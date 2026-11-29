@@ -782,7 +782,21 @@ typedef struct {
   /// without any additional synchronization.
   /// Not used if a FlutterCompositor is supplied in FlutterProjectArgs.
   FlutterVulkanPresentCallback present_image_callback;
-
+  /// When the embedder specifies that a texture has a frame available, the
+  /// engine will call this method (on an internal engine managed thread) so
+  /// that external texture details can be supplied to the engine for subsequent
+  /// composition. Prior to returning from this callback, the embedder must
+  /// perform a host sync, and so the engine can sample the VkImage without any
+  /// additional synchronization.
+  /// flutter-pi leaves this NULL; it is declared so that the field below has
+  /// the engine's offset.
+  void* external_texture_frame_callback;
+  /// Telosnex engine patch 0020: the transformation to apply to the render
+  /// target before any rendering operations, as in
+  /// `FlutterOpenGLRendererConfig.surface_transformation`. Optional. With a
+  /// compositor it applies to the layers. An engine without the patch
+  /// ignores it.
+  TransformationCallback surface_transformation;
 } FlutterVulkanRendererConfig;
 
 typedef struct {

@@ -458,10 +458,61 @@ struct view_geometry window_get_view_geometry(struct window *window) {
         .display_to_view_transform = window->display_to_view_transform,
         .view_to_display_transform = window->view_to_display_transform,
         .device_pixel_ratio = window->pixel_ratio,
+        .rotation = window->rotation,
     };
     window_unlock(window);
 
     return geometry;
+}
+
+int window_set_rotation(struct window *window, drm_plane_transform_t rotation) {
+    ASSERT_NOT_NULL(window);
+
+    if (!PLANE_TRANSFORM_IS_ONLY_ROTATION(rotation)) {
+        return EINVAL;
+    }
+
+    window_lock(window);
+
+    if (window->rotation.u64 == rotation.u64) {
+        window_unlock(window);
+        return 0;
+    }
+
+    int width = (int) window->display_size.x;
+    int height = (int) window->display_size.y;
+
+    fill_view_matrices(rotation, width, height, &window->display_to_view_transform, &window->view_to_display_transform);
+    window->view_size = rotation.rotate_90 || rotation.rotate_270 ? VEC2F(height, width) : VEC2F(width, height);
+    window->rotation = rotation;
+
+    // Same invariant as window_init: orientation is original_orientation
+    // rotated clockwise by the rotation.
+    enum device_orientation orientation = window->original_orientation;
+    for (drm_plane_transform_t r = rotation; r.u64 != PLANE_TRANSFORM_ROTATE_0.u64; r = PLANE_TRANSFORM_ROTATE_CCW(r)) {
+        orientation = ORIENTATION_ROTATE_CW(orientation);
+    }
+    window->orientation = orientation;
+
+    // The cursor image is pre-rotated. Rebuild it for the new rotation; this
+    // also commits the last composition so the new cursor shows right away.
+    if (window->cursor_enabled && window->set_cursor_locked != NULL) {
+        window->set_cursor_locked(window, false, false, false, POINTER_KIND_NONE, false, VEC2I(0, 0));
+    }
+
+    UNUSED struct vec2f view_size = window->view_size;
+    window_unlock(window);
+
+    LOG_DEBUG(
+        "Window rotation is now %s; view size %.0fx%.0f.\n",
+        rotation.rotate_0    ? "0"   :
+        rotation.rotate_90   ? "90"  :
+        rotation.rotate_180  ? "180" :
+                               "270",
+        view_size.x,
+        view_size.y
+    );
+    return 0;
 }
 
 double window_get_refresh_rate(struct window *window) {
@@ -1679,7 +1730,7 @@ static int kms_window_set_cursor_locked(
     }
 
     if (enabled) {
-        if (cursor == NULL || icon != cursor->icon) {
+        if (cursor == NULL || icon != cursor->icon || cursor->rotation.u64 != window->rotation.u64) {
             cursor = cursor_buffer_new(window->kms.drmdev, window->kms.pointer_icon, window->rotation);
             if (cursor == NULL) {
                 return EIO;

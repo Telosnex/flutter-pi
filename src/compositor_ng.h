@@ -16,6 +16,7 @@
 #include "flutter-pi.h"
 #include "frame_scheduler.h"
 #include "modesetting.h"
+#include "notifier_listener.h"
 #include "pixel_format.h"
 #include "util/collection.h"
 #include "util/refcounting.h"
@@ -161,6 +162,18 @@ void compositor_destroy(struct compositor *compositor);
 DECLARE_REF_OPS(compositor)
 
 void compositor_get_view_geometry(struct compositor *compositor, struct view_geometry *view_geometry_out);
+
+/// Changes the clockwise rotation of the main window while the app runs, then
+/// notifies the rotation listeners. See window_set_rotation. Returns EINVAL for
+/// anything but 0, 90, 180 or 270 degrees.
+int compositor_set_rotation(struct compositor *compositor, drm_plane_transform_t rotation);
+
+/// @p notify runs once right away, then after each rotation change, on the
+/// thread that changed it. Its argument is NULL; read the rotation with
+/// compositor_get_view_geometry. It must not listen or unlisten.
+struct listener *compositor_listen_rotation(struct compositor *compositor, listener_cb_t notify, void_callback_t destroy, void *userdata);
+
+int compositor_unlisten_rotation(struct compositor *compositor, struct listener *listener);
 
 ATTR_PURE double compositor_get_refresh_rate(struct compositor *compositor);
 

@@ -431,6 +431,62 @@ static void on_receive_mouse_cursor(ASSERTED void *userdata, const FlutterPlatfo
     }
 }
 
+static void on_receive_telosnex_display(void *userdata, const FlutterPlatformMessage *message) {
+    const struct raw_std_value *method_call, *arg;
+    struct plugin *plugin;
+
+    ASSUME(userdata);
+    ASSUME(message);
+    plugin = userdata;
+
+    method_call = (const struct raw_std_value *) (message->message);
+    if (!raw_std_method_call_check(method_call, message->message_size)) {
+        platch_respond_illegal_arg_std(message->response_handle, "Malformed platform message.");
+        return;
+    }
+
+    arg = raw_std_method_call_get_arg(method_call);
+
+    if (raw_std_method_call_is_method(method_call, "getRotation")) {
+        platch_respond_success_std(
+            message->response_handle,
+            &STDMAP2(
+                STDSTRING("rotation"),
+                STDINT64(flutterpi_get_rotation(plugin->flutterpi)),
+                STDSTRING("canRotate"),
+                STDBOOL(flutterpi_can_rotate_at_runtime(plugin->flutterpi))
+            )
+        );
+    } else if (raw_std_method_call_is_method(method_call, "setRotation")) {
+        if (!raw_std_value_is_int(arg)) {
+            platch_respond_illegal_arg_std(message->response_handle, "Expected `arg` to be an int: 0, 90, 180 or 270.");
+            return;
+        }
+
+        int64_t degrees = raw_std_value_as_int(arg);
+        if (degrees != 0 && degrees != 90 && degrees != 180 && degrees != 270) {
+            platch_respond_illegal_arg_std(message->response_handle, "Expected `arg` to be 0, 90, 180 or 270.");
+            return;
+        }
+
+        int ok = flutterpi_set_rotation(plugin->flutterpi, (int) degrees);
+        if (ok == ENOTSUP) {
+            platch_respond_error_std(
+                message->response_handle,
+                "unsupported",
+                "This engine cannot rotate the display at runtime.",
+                NULL
+            );
+        } else if (ok != 0) {
+            platch_respond_native_error_std(message->response_handle, ok);
+        } else {
+            platch_respond_success_std(message->response_handle, &STDNULL);
+        }
+    } else {
+        platch_respond_not_implemented(message->response_handle);
+    }
+}
+
 enum plugin_init_result services_init(struct flutterpi *flutterpi, void **userdata_out) {
     struct plugin_registry *registry;
     struct plugin *plugin;
@@ -491,9 +547,18 @@ enum plugin_init_result services_init(struct flutterpi *flutterpi, void **userda
         goto fail_remove_platform_views_receiver;
     }
 
+    ok = plugin_registry_set_receiver_v2_locked(registry, TELOSNEX_DISPLAY_CHANNEL, on_receive_telosnex_display, plugin);
+    if (ok != 0) {
+        LOG_ERROR("Could not set \"" TELOSNEX_DISPLAY_CHANNEL "\" receiver. plugin_registry_set_receiver_v2_locked: %s\n", strerror(ok));
+        goto fail_remove_mousecursor_receiver;
+    }
+
     *userdata_out = plugin;
 
     return 0;
+
+fail_remove_mousecursor_receiver:
+    plugin_registry_remove_receiver_v2_locked(registry, FLUTTER_MOUSECURSOR_CHANNEL);
 
 fail_remove_platform_views_receiver:
     plugin_registry_remove_receiver_v2_locked(registry, FLUTTER_PLATFORM_VIEWS_CHANNEL);
@@ -533,6 +598,7 @@ void services_deinit(struct flutterpi *flutterpi, void *userdata) {
     plugin_registry_remove_receiver_v2_locked(registry, FLUTTER_ACCESSIBILITY_CHANNEL);
     plugin_registry_remove_receiver_v2_locked(registry, FLUTTER_PLATFORM_VIEWS_CHANNEL);
     plugin_registry_remove_receiver_v2_locked(registry, FLUTTER_MOUSECURSOR_CHANNEL);
+    plugin_registry_remove_receiver_v2_locked(registry, TELOSNEX_DISPLAY_CHANNEL);
     free(plugin->clipboard_text);
     free(plugin);
 }
