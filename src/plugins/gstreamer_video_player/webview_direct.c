@@ -640,10 +640,14 @@ static struct {
 /// and above the limit it ends its own web process, which the app shows as
 /// "the web page process crashed". TELOSNEX_WEBKIT_MEMORY_LIMIT_MB overrides
 /// the limit for experiments.
-static WebKitMemoryPressureSettings *memory_pressure_settings(void) {
+static guint device_ram_mb(void) {
     long pages = sysconf(_SC_PHYS_PAGES);
     long page_size = sysconf(_SC_PAGESIZE);
-    guint ram_mb = pages > 0 && page_size > 0 ? (guint) ((unsigned long long) pages * (unsigned long long) page_size / (1024ull * 1024ull)) : 1024;
+    return pages > 0 && page_size > 0 ? (guint) ((unsigned long long) pages * (unsigned long long) page_size / (1024ull * 1024ull)) : 1024;
+}
+
+static WebKitMemoryPressureSettings *memory_pressure_settings(void) {
+    guint ram_mb = device_ram_mb();
     guint limit_mb = ram_mb / 4;
     if (limit_mb < 192) limit_mb = 192;
     if (limit_mb > 2048) limit_mb = 2048;
@@ -884,6 +888,13 @@ static gboolean create_on_thread(void *userdata) {
     // frame. WebKit's own scroll animation would smooth them a second time,
     // making the page lag behind the fingers.
     webkit_settings_set_enable_smooth_scrolling(webkit_web_view_get_settings(web_view), FALSE);
+    // Below 2 GB RAM, no back/forward page cache (TEL-2980). The cache keeps
+    // the page that was left alive, in its own process after a cross-site
+    // navigation: on 2026-11-30 a 1 GB Pi had five page processes and full
+    // swap for 40 s while one news page loaded. Back then reloads the page.
+    if (device_ram_mb() < 2048) {
+        webkit_settings_set_enable_page_cache(webkit_web_view_get_settings(web_view), FALSE);
+    }
     if (view->configure != NULL) {
         view->configure(G_OBJECT(web_view), view->userdata);
     }
