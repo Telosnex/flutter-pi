@@ -16,6 +16,7 @@
 #include <stdlib.h>
 #include <inttypes.h>
 #include <string.h>
+#include <unistd.h>
 
 #include <EGL/egl.h>
 #include <EGL/eglext.h>
@@ -631,6 +632,35 @@ static struct {
     WebKitNetworkSession *network_session;
 } shared;
 
+/// WebKit's memory-pressure policy, from the device's RAM (TEL-2980).
+/// WebKit's defaults assume a desktop: limit = min(3 GB, RAM), caches freed
+/// at 33% of that, never kills its own page, checks every 30 s. On a 1 GB Pi
+/// the system runs out long before the page reaches 330 MB. Here the limit is
+/// a quarter of RAM (192 MB .. 2 GB): WebKit frees caches and JIT code early,
+/// and above the limit it ends its own web process, which the app shows as
+/// "the web page process crashed". TELOSNEX_WEBKIT_MEMORY_LIMIT_MB overrides
+/// the limit for experiments.
+static WebKitMemoryPressureSettings *memory_pressure_settings(void) {
+    long pages = sysconf(_SC_PHYS_PAGES);
+    long page_size = sysconf(_SC_PAGESIZE);
+    guint ram_mb = pages > 0 && page_size > 0 ? (guint) ((unsigned long long) pages * (unsigned long long) page_size / (1024ull * 1024ull)) : 1024;
+    guint limit_mb = ram_mb / 4;
+    if (limit_mb < 192) limit_mb = 192;
+    if (limit_mb > 2048) limit_mb = 2048;
+    const char *override = getenv("TELOSNEX_WEBKIT_MEMORY_LIMIT_MB");
+    if (override != NULL && atoi(override) > 0) limit_mb = (guint) atoi(override);
+
+    WebKitMemoryPressureSettings *settings = webkit_memory_pressure_settings_new();
+    webkit_memory_pressure_settings_set_memory_limit(settings, limit_mb);
+    webkit_memory_pressure_settings_set_conservative_threshold(settings, 0.4);
+    webkit_memory_pressure_settings_set_strict_threshold(settings, 0.6);
+    webkit_memory_pressure_settings_set_kill_threshold(settings, 1.0);
+    webkit_memory_pressure_settings_set_poll_interval(settings, 2.0);
+    // Once per process; release builds compile LOG_DEBUG out.
+    LOG_ERROR_UNPREFIXED("[flutter-pi] webview: WebKit memory limit %u MB (RAM %u MB)\n", limit_mb, ram_mb);
+    return settings;
+}
+
 static void *run_webkit_thread(void *userdata) {
     GMainLoop *loop;
     GError *error = NULL;
@@ -649,8 +679,11 @@ static void *run_webkit_thread(void *userdata) {
 
     g_mutex_lock(&shared.lock);
     shared.display = display;
+    WebKitMemoryPressureSettings *pressure = display != NULL ? memory_pressure_settings() : NULL;
     shared.web_context = display != NULL ? WEBKIT_WEB_CONTEXT(g_object_new(WEBKIT_TYPE_WEB_CONTEXT, NULL)) : NULL;
     if (shared.web_context != NULL) {
+        // Network process policy: must be set before the first session.
+        webkit_network_session_set_memory_pressure_settings(pressure);
         // Same persistent directories/settings as WebKit's default session,
         // but owned here, for the lifetime of the WebKit thread. The default
         // session has a C++ static destructor: exit() on the platform thread
@@ -663,10 +696,12 @@ static void *run_webkit_thread(void *userdata) {
         // effect. Use public APIs rather than terminating shared web processes.
         webkit_web_context_set_cache_model(shared.web_context, WEBKIT_CACHE_MODEL_DOCUMENT_VIEWER);
         g_object_unref(shared.web_context);
-        shared.web_context = webkit_web_context_new();
+        // Web process policy: a construct-only property of the context.
+        shared.web_context = WEBKIT_WEB_CONTEXT(g_object_new(WEBKIT_TYPE_WEB_CONTEXT, "memory-pressure-settings", pressure, NULL));
         // Workers can still legitimately retain processes after their last
         // view closes. DocumentViewer is not a worker-termination policy.
     }
+    if (pressure != NULL) webkit_memory_pressure_settings_free(pressure);
     shared.ready = true;
     g_cond_broadcast(&shared.cond);
     g_mutex_unlock(&shared.lock);
