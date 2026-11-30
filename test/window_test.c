@@ -140,6 +140,16 @@ static void assert_rotation(struct window *window, drm_plane_transform_t rotatio
     struct vec2f far = transform_point(g.view_to_display_transform, view_size);
     assert_point(VEC2F(800 - origin_on_display.x, 480 - origin_on_display.y), far);
 
+    // Exact entries: 1e-16 from cos(90) made the engine ask for 1921 wide
+    // backing stores at 270 degrees.
+    const struct mat3f *m[2] = { &g.view_to_display_transform, &g.display_to_view_transform };
+    for (int i = 0; i < 2; i++) {
+        TEST_ASSERT_TRUE(m[i]->scaleX == round(m[i]->scaleX));
+        TEST_ASSERT_TRUE(m[i]->skewX == round(m[i]->skewX));
+        TEST_ASSERT_TRUE(m[i]->skewY == round(m[i]->skewY));
+        TEST_ASSERT_TRUE(m[i]->scaleY == round(m[i]->scaleY));
+    }
+
     // Touch: display -> view inverts view -> display.
     struct vec2f p = VEC2F(123, 45);
     assert_point(p, transform_point(g.display_to_view_transform, transform_point(g.view_to_display_transform, p)));

@@ -252,6 +252,17 @@ void window_destroy(struct window *window);
 DEFINE_STATIC_LOCK_OPS(window, lock)
 DEFINE_REF_OPS(window, n_refs)
 
+/// A rotation matrix with exact entries. MAT3F_ROTZ uses cos and sin, which
+/// give 1e-16 instead of 0; the engine then rounds a 1920 wide backing store
+/// up to 1921 and flutter-pi makes a new render surface.
+static struct mat3f exact_rotation(int cos_value, int sin_value, double trans_x, double trans_y) {
+    return (struct mat3f){
+        .scaleX = cos_value, .skewX = -sin_value, .transX = trans_x,
+        .skewY = sin_value, .scaleY = cos_value, .transY = trans_y,
+        .pers0 = 0, .pers1 = 0, .pers2 = 1,
+    };
+}
+
 static void fill_view_matrices(
     drm_plane_transform_t transform,
     int display_width,
@@ -262,29 +273,17 @@ static void fill_view_matrices(
     assert(PLANE_TRANSFORM_IS_ONLY_ROTATION(transform));
 
     if (transform.rotate_0) {
-        *view_to_display_transform_out = MAT3F_TRANSLATION(0, 0);
-
-        *display_to_view_transform_out = MAT3F_TRANSLATION(0, 0);
+        *view_to_display_transform_out = exact_rotation(1, 0, 0, 0);
+        *display_to_view_transform_out = exact_rotation(1, 0, 0, 0);
     } else if (transform.rotate_90) {
-        *view_to_display_transform_out = MAT3F_ROTZ(90);
-        view_to_display_transform_out->transX = display_width;
-
-        *display_to_view_transform_out = MAT3F_ROTZ(-90);
-        display_to_view_transform_out->transY = display_width;
+        *view_to_display_transform_out = exact_rotation(0, 1, display_width, 0);
+        *display_to_view_transform_out = exact_rotation(0, -1, 0, display_width);
     } else if (transform.rotate_180) {
-        *view_to_display_transform_out = MAT3F_ROTZ(180);
-        view_to_display_transform_out->transX = display_width;
-        view_to_display_transform_out->transY = display_height;
-
-        *display_to_view_transform_out = MAT3F_ROTZ(-180);
-        display_to_view_transform_out->transX = display_width;
-        display_to_view_transform_out->transY = display_height;
+        *view_to_display_transform_out = exact_rotation(-1, 0, display_width, display_height);
+        *display_to_view_transform_out = exact_rotation(-1, 0, display_width, display_height);
     } else if (transform.rotate_270) {
-        *view_to_display_transform_out = MAT3F_ROTZ(270);
-        view_to_display_transform_out->transY = display_height;
-
-        *display_to_view_transform_out = MAT3F_ROTZ(-270);
-        display_to_view_transform_out->transX = display_height;
+        *view_to_display_transform_out = exact_rotation(0, -1, 0, display_height);
+        *display_to_view_transform_out = exact_rotation(0, 1, display_height, 0);
     }
 }
 
