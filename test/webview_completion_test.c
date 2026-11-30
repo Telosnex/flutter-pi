@@ -63,6 +63,40 @@ bool dmabuf_surface_take_import_failed(struct dmabuf_surface *s) {
 unsigned dmabuf_surface_take_unshown_count(void) {
     return 0;
 }
+static drm_plane_transform_t display_rotation_stub;
+static unsigned newest_refs, newest_unrefs, listens, unlistens;
+static void_callback_t listener_destroy_cb;
+static void *listener_userdata;
+void compositor_get_view_geometry(struct compositor *c, struct view_geometry *geometry_out) {
+    (void) c;
+    memset(geometry_out, 0, sizeof *geometry_out);
+    geometry_out->rotation = display_rotation_stub;
+}
+struct listener *compositor_listen_rotation(struct compositor *c, listener_cb_t notify, void_callback_t destroy, void *userdata) {
+    (void) c;
+    listens++;
+    notify(NULL, userdata);  // Like notifier_listen: once right away.
+    listener_destroy_cb = destroy;
+    listener_userdata = userdata;
+    return (struct listener *) &listener_userdata;
+}
+int compositor_unlisten_rotation(struct compositor *c, struct listener *listener) {
+    (void) c;
+    TEST_ASSERT_EQUAL_PTR(&listener_userdata, listener);
+    unlistens++;
+    listener_destroy_cb(listener_userdata);
+    return 0;
+}
+struct dmabuf_surface_buffer *dmabuf_surface_ref_newest(struct dmabuf_surface *s, struct dmabuf *dmabuf_out) {
+    (void) s;
+    (void) dmabuf_out;
+    newest_refs++;
+    return NULL;  // Nothing on screen; a GPU copy needs real hardware.
+}
+void dmabuf_surface_buffer_unref(struct dmabuf_surface_buffer *buffer) {
+    (void) buffer;
+    newest_unrefs++;
+}
 bool kms_trace_enabled(void) {
     return false;
 }
@@ -81,6 +115,8 @@ void setUp(void) {
     pending_data = NULL;
     reject = inline_callback = false;
     resize_calls = 0;
+    display_rotation_stub = PLANE_TRANSFORM_ROTATE_0;
+    newest_refs = newest_unrefs = listens = unlistens = 0;
 }
 void tearDown(void) {
     if (view) {
@@ -204,6 +240,79 @@ static void test_resize_queued_before_close_drops_its_reference_safely(void) {
     TEST_ASSERT_EQUAL_UINT(0, resize_calls);
 }
 
+static void assert_maps(int rotation, float out_x, float out_y, float src_x, float src_y) {
+    float m[4];
+    TEST_ASSERT_TRUE(webview_gpu_rotation_matrix(rotation, m));
+    // GLSL mat2 is column-major: m * p = col0 * p.x + col1 * p.y.
+    TEST_ASSERT_EQUAL_FLOAT(src_x, m[0] * out_x + m[2] * out_y);
+    TEST_ASSERT_EQUAL_FLOAT(src_y, m[1] * out_x + m[3] * out_y);
+}
+static void test_rotation_matrix_turns_content_clockwise(void) {
+    // y-down image space, centred. The source's top-left corner (-1, -1)
+    // must show at the output corner it moves to when turned clockwise.
+    assert_maps(0, -1, -1, -1, -1);
+    assert_maps(90, 1, -1, -1, -1);    // top-left goes to top-right
+    assert_maps(180, 1, 1, -1, -1);    // ... to bottom-right
+    assert_maps(270, -1, 1, -1, -1);   // ... to bottom-left
+    // The source's top edge centre shows on the right edge at 90 degrees.
+    assert_maps(90, 1, 0, 0, -1);
+    float m[4];
+    TEST_ASSERT_FALSE(webview_gpu_rotation_matrix(45, m));
+    TEST_ASSERT_FALSE(webview_gpu_rotation_matrix(-90, m));
+}
+static void test_copy_rejects_other_angles(void) {
+    struct dmabuf out;
+    struct webview_gpu_source src = { .width = 4, .height = 4, .fd = 0 };
+    TEST_ASSERT_EQUAL_INT(EINVAL, webview_gpu_copy_dmabuf(NULL, &src, 45, &out));
+}
+static void test_rotate_task_skips_closed_view(void) {
+    display_rotation_stub = PLANE_TRANSFORM_ROTATE_180;
+    TEST_ASSERT_EQUAL_INT(G_SOURCE_REMOVE, rotate_on_thread(view));
+    TEST_ASSERT_EQUAL_UINT(0, newest_refs);
+}
+static void test_rotate_task_skips_unchanged_rotation(void) {
+    view->web_view = (WebKitWebView *) buffer;
+    view->pushed_rotation = 180;
+    display_rotation_stub = PLANE_TRANSFORM_ROTATE_180;
+    rotate_on_thread(view);
+    TEST_ASSERT_EQUAL_UINT(0, newest_refs);
+    view->web_view = NULL;
+}
+static void test_rotate_task_without_shown_frame_keeps_rotation(void) {
+    view->web_view = (WebKitWebView *) buffer;
+    view->pushed_rotation = 0;
+    display_rotation_stub = PLANE_TRANSFORM_ROTATE_90;
+    rotate_on_thread(view);
+    TEST_ASSERT_EQUAL_UINT(1, newest_refs);
+    TEST_ASSERT_EQUAL_UINT(0, newest_unrefs);
+    // The next WebKit frame is copied at 90 degrees and records it.
+    TEST_ASSERT_EQUAL_INT(0, view->pushed_rotation);
+    view->web_view = NULL;
+}
+static gpointer rotate_from_platform_thread(gpointer data) {
+    on_rotation_changed(NULL, data);
+    return NULL;
+}
+static void test_rotation_queued_before_close_drops_its_reference_safely(void) {
+    display_rotation_stub = PLANE_TRANSFORM_ROTATE_270;
+    g_thread_join(g_thread_new("test-rotate", rotate_from_platform_thread, view));
+    TEST_ASSERT_TRUE(g_atomic_ref_count_compare(&view->n_refs, 2));
+    view_unref(view);
+    view = NULL;
+    while (g_main_context_iteration(shared.context, false)) {}
+    TEST_ASSERT_EQUAL_UINT(0, newest_refs);
+}
+static void test_destroy_removes_rotation_listener(void) {
+    // As webview_direct_new does after the view exists.
+    view->rotation_listener = compositor_listen_rotation(NULL, on_rotation_changed, view_unref_void, view_ref(view));
+    TEST_ASSERT_EQUAL_UINT(1, listens);
+    while (g_main_context_iteration(shared.context, false)) {}  // the first, immediate notify
+    TEST_ASSERT_TRUE(g_atomic_ref_count_compare(&view->n_refs, 2));
+    webview_direct_destroy(view);  // destroy_on_thread is a no-op: no web_view
+    view = NULL;
+    TEST_ASSERT_EQUAL_UINT(1, unlistens);
+}
+
 int main(void) {
     UNITY_BEGIN();
     RUN_TEST(test_rejected_repaint_has_no_callback_reference);
@@ -215,5 +324,12 @@ int main(void) {
     RUN_TEST(test_resize_keeps_document_and_accepts_short_viewport);
     RUN_TEST(test_resize_rejects_out_of_range_dimensions);
     RUN_TEST(test_resize_queued_before_close_drops_its_reference_safely);
+    RUN_TEST(test_rotation_matrix_turns_content_clockwise);
+    RUN_TEST(test_copy_rejects_other_angles);
+    RUN_TEST(test_rotate_task_skips_closed_view);
+    RUN_TEST(test_rotate_task_skips_unchanged_rotation);
+    RUN_TEST(test_rotate_task_without_shown_frame_keeps_rotation);
+    RUN_TEST(test_rotation_queued_before_close_drops_its_reference_safely);
+    RUN_TEST(test_destroy_removes_rotation_listener);
     return UNITY_END();
 }

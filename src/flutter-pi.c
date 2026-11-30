@@ -10,6 +10,7 @@
 #include <locale.h>
 #include <math.h>
 #include <signal.h>
+#include <stdatomic.h>
 #include <stdbool.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -254,6 +255,12 @@ struct flutterpi {
 
         bool next_frame_request_is_secondary;
     } flutter;
+
+    /// Set once the engine asked for the surface transformation. An engine
+    /// that never asks would not show a rotation change, so runtime rotation
+    /// is refused until then. GL engines always ask; Vulkan engines ask with
+    /// Telosnex engine patch 0020.
+    atomic_bool surface_transformation_read;
 
     /// main event loop
     pthread_t event_loop_thread;
@@ -571,12 +578,15 @@ static void on_frame_request(void *userdata, intptr_t baton) {
     frame_scheduler_on_fl_vsync_request(flutterpi->frame_scheduler, baton);
 }
 
-UNUSED static FlutterTransformation on_get_transformation(void *userdata) {
+static FlutterTransformation on_get_transformation(void *userdata) {
     struct view_geometry geometry;
     struct flutterpi *flutterpi;
 
     ASSERT_NOT_NULL(userdata);
     flutterpi = userdata;
+
+    // Raster thread, once per frame.
+    atomic_store_explicit(&flutterpi->surface_transformation_read, true, memory_order_relaxed);
 
     compositor_get_view_geometry(flutterpi->compositor, &geometry);
 
@@ -1355,6 +1365,7 @@ static FlutterEngine create_flutter_engine(
         renderer_config.vulkan.get_instance_proc_address_callback = on_get_vulkan_proc_address;
         renderer_config.vulkan.get_next_image_callback = on_get_next_vulkan_image;
         renderer_config.vulkan.present_image_callback = on_present_vulkan_image;
+        renderer_config.vulkan.surface_transformation = on_get_transformation;
 #else
         UNREACHABLE();
 #endif
@@ -1447,9 +1458,112 @@ static FlutterEngine create_flutter_engine(
     return engine;
 }
 
+/// Sends the current view size and device pixel ratio to the engine.
+static int send_window_metrics(struct flutterpi *flutterpi) {
+    struct view_geometry geometry;
+    FlutterEngineResult engine_result;
+
+    compositor_get_view_geometry(flutterpi->compositor, &geometry);
+
+    // just so we get an error if the window metrics event was expanded without us noticing
+    FlutterWindowMetricsEvent window_metrics_event;
+    memset(&window_metrics_event, 0, sizeof(window_metrics_event));
+
+    window_metrics_event.struct_size = sizeof(FlutterWindowMetricsEvent);
+    window_metrics_event.width = geometry.view_size.x;
+    window_metrics_event.height = geometry.view_size.y;
+    window_metrics_event.pixel_ratio = geometry.device_pixel_ratio;
+    window_metrics_event.left = 0;
+    window_metrics_event.top = 0;
+    window_metrics_event.physical_view_inset_top = 0;
+    window_metrics_event.physical_view_inset_right = 0;
+    window_metrics_event.physical_view_inset_bottom = 0;
+    window_metrics_event.physical_view_inset_left = 0;
+
+    engine_result = flutterpi->flutter.procs.SendWindowMetricsEvent(flutterpi->flutter.engine, &window_metrics_event);
+    if (engine_result != kSuccess) {
+        LOG_ERROR(
+            "Could not send window metrics to flutter engine. FlutterEngineSendWindowMetricsEvent: %s\n",
+            FLUTTER_RESULT_TO_STRING(engine_result)
+        );
+        return EIO;
+    }
+    return 0;
+}
+
+int flutterpi_get_rotation(struct flutterpi *flutterpi) {
+    struct view_geometry geometry;
+
+    ASSERT_NOT_NULL(flutterpi);
+    compositor_get_view_geometry(flutterpi->compositor, &geometry);
+    return geometry.rotation.rotate_90  ? 90 :
+           geometry.rotation.rotate_180 ? 180 :
+           geometry.rotation.rotate_270 ? 270 :
+                                          0;
+}
+
+bool flutterpi_can_rotate_at_runtime(struct flutterpi *flutterpi) {
+    ASSERT_NOT_NULL(flutterpi);
+    return atomic_load_explicit(&flutterpi->surface_transformation_read, memory_order_relaxed);
+}
+
+int flutterpi_set_rotation(struct flutterpi *flutterpi, int degrees) {
+    drm_plane_transform_t rotation;
+    struct view_geometry geometry;
+    int ok;
+
+    ASSERT_NOT_NULL(flutterpi);
+
+    switch (degrees) {
+        case 0: rotation = PLANE_TRANSFORM_ROTATE_0; break;
+        case 90: rotation = PLANE_TRANSFORM_ROTATE_90; break;
+        case 180: rotation = PLANE_TRANSFORM_ROTATE_180; break;
+        case 270: rotation = PLANE_TRANSFORM_ROTATE_270; break;
+        default: return EINVAL;
+    }
+
+    if (!flutterpi_can_rotate_at_runtime(flutterpi)) {
+        return ENOTSUP;
+    }
+
+    if (flutterpi_get_rotation(flutterpi) == degrees) {
+        return 0;
+    }
+
+    ok = compositor_set_rotation(flutterpi->compositor, rotation);
+    if (ok != 0) {
+        return ok;
+    }
+
+    // Touch is in display coordinates. From the next event on, it maps to the
+    // rotated view. Mouse and touchpad deltas are in the user's frame and
+    // also map through these transforms.
+    compositor_get_view_geometry(flutterpi->compositor, &geometry);
+    if (flutterpi->user_input != NULL) {
+        user_input_set_transform(
+            flutterpi->user_input,
+            &geometry.display_to_view_transform,
+            &geometry.view_to_display_transform,
+            geometry.display_size.x,
+            geometry.display_size.y,
+            geometry.device_pixel_ratio
+        );
+    }
+
+    // The engine reads the new surface transformation at its next frame, and
+    // a metrics event always schedules one, even when the size is unchanged
+    // (180 degrees).
+    ok = send_window_metrics(flutterpi);
+    if (ok != 0) {
+        return ok;
+    }
+
+    LOG_DEBUG("Rotation is now %d degrees.\n", degrees);
+    return 0;
+}
+
 static int flutterpi_run(struct flutterpi *flutterpi) {
     FlutterEngineProcTable *procs;
-    struct view_geometry geometry;
     FlutterEngineResult engine_result;
     FlutterEngine engine;
     int ok, evloop_fd;
@@ -1518,30 +1632,9 @@ static int flutterpi_run(struct flutterpi *flutterpi) {
         goto fail_shutdown_engine;
     }
 
-    compositor_get_view_geometry(flutterpi->compositor, &geometry);
-
-    // just so we get an error if the window metrics event was expanded without us noticing
-    FlutterWindowMetricsEvent window_metrics_event;
-    memset(&window_metrics_event, 0, sizeof(window_metrics_event));
-
-    window_metrics_event.struct_size = sizeof(FlutterWindowMetricsEvent);
-    window_metrics_event.width = geometry.view_size.x;
-    window_metrics_event.height = geometry.view_size.y;
-    window_metrics_event.pixel_ratio = geometry.device_pixel_ratio;
-    window_metrics_event.left = 0;
-    window_metrics_event.top = 0;
-    window_metrics_event.physical_view_inset_top = 0;
-    window_metrics_event.physical_view_inset_right = 0;
-    window_metrics_event.physical_view_inset_bottom = 0;
-    window_metrics_event.physical_view_inset_left = 0;
-
     // update window size
-    engine_result = procs->SendWindowMetricsEvent(engine, &window_metrics_event);
-    if (engine_result != kSuccess) {
-        LOG_ERROR(
-            "Could not send window metrics to flutter engine. FlutterEngineSendWindowMetricsEvent: %s\n",
-            FLUTTER_RESULT_TO_STRING(engine_result)
-        );
+    ok = send_window_metrics(flutterpi);
+    if (ok != 0) {
         goto fail_shutdown_engine;
     }
 
@@ -2893,6 +2986,7 @@ struct flutterpi *flutterpi_new_from_args(int argc, char **argv) {
     fpi->locales = locales;
     fpi->tracer = tracer;
     fpi->compositor = compositor;
+    atomic_init(&fpi->surface_transformation_read, false);
     fpi->frame_scheduler = scheduler;
     fpi->gl_renderer = gl_renderer;
     fpi->vk_renderer = vk_renderer;

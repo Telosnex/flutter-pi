@@ -252,6 +252,17 @@ void window_destroy(struct window *window);
 DEFINE_STATIC_LOCK_OPS(window, lock)
 DEFINE_REF_OPS(window, n_refs)
 
+/// A rotation matrix with exact entries. MAT3F_ROTZ uses cos and sin, which
+/// give 1e-16 instead of 0; the engine then rounds a 1920 wide backing store
+/// up to 1921 and flutter-pi makes a new render surface.
+static struct mat3f exact_rotation(int cos_value, int sin_value, double trans_x, double trans_y) {
+    return (struct mat3f){
+        .scaleX = cos_value, .skewX = -sin_value, .transX = trans_x,
+        .skewY = sin_value, .scaleY = cos_value, .transY = trans_y,
+        .pers0 = 0, .pers1 = 0, .pers2 = 1,
+    };
+}
+
 static void fill_view_matrices(
     drm_plane_transform_t transform,
     int display_width,
@@ -262,29 +273,17 @@ static void fill_view_matrices(
     assert(PLANE_TRANSFORM_IS_ONLY_ROTATION(transform));
 
     if (transform.rotate_0) {
-        *view_to_display_transform_out = MAT3F_TRANSLATION(0, 0);
-
-        *display_to_view_transform_out = MAT3F_TRANSLATION(0, 0);
+        *view_to_display_transform_out = exact_rotation(1, 0, 0, 0);
+        *display_to_view_transform_out = exact_rotation(1, 0, 0, 0);
     } else if (transform.rotate_90) {
-        *view_to_display_transform_out = MAT3F_ROTZ(90);
-        view_to_display_transform_out->transX = display_width;
-
-        *display_to_view_transform_out = MAT3F_ROTZ(-90);
-        display_to_view_transform_out->transY = display_width;
+        *view_to_display_transform_out = exact_rotation(0, 1, display_width, 0);
+        *display_to_view_transform_out = exact_rotation(0, -1, 0, display_width);
     } else if (transform.rotate_180) {
-        *view_to_display_transform_out = MAT3F_ROTZ(180);
-        view_to_display_transform_out->transX = display_width;
-        view_to_display_transform_out->transY = display_height;
-
-        *display_to_view_transform_out = MAT3F_ROTZ(-180);
-        display_to_view_transform_out->transX = display_width;
-        display_to_view_transform_out->transY = display_height;
+        *view_to_display_transform_out = exact_rotation(-1, 0, display_width, display_height);
+        *display_to_view_transform_out = exact_rotation(-1, 0, display_width, display_height);
     } else if (transform.rotate_270) {
-        *view_to_display_transform_out = MAT3F_ROTZ(270);
-        view_to_display_transform_out->transY = display_height;
-
-        *display_to_view_transform_out = MAT3F_ROTZ(-270);
-        display_to_view_transform_out->transX = display_height;
+        *view_to_display_transform_out = exact_rotation(0, -1, 0, display_height);
+        *display_to_view_transform_out = exact_rotation(0, 1, display_height, 0);
     }
 }
 
@@ -458,10 +457,61 @@ struct view_geometry window_get_view_geometry(struct window *window) {
         .display_to_view_transform = window->display_to_view_transform,
         .view_to_display_transform = window->view_to_display_transform,
         .device_pixel_ratio = window->pixel_ratio,
+        .rotation = window->rotation,
     };
     window_unlock(window);
 
     return geometry;
+}
+
+int window_set_rotation(struct window *window, drm_plane_transform_t rotation) {
+    ASSERT_NOT_NULL(window);
+
+    if (!PLANE_TRANSFORM_IS_ONLY_ROTATION(rotation)) {
+        return EINVAL;
+    }
+
+    window_lock(window);
+
+    if (window->rotation.u64 == rotation.u64) {
+        window_unlock(window);
+        return 0;
+    }
+
+    int width = (int) window->display_size.x;
+    int height = (int) window->display_size.y;
+
+    fill_view_matrices(rotation, width, height, &window->display_to_view_transform, &window->view_to_display_transform);
+    window->view_size = rotation.rotate_90 || rotation.rotate_270 ? VEC2F(height, width) : VEC2F(width, height);
+    window->rotation = rotation;
+
+    // Same invariant as window_init: orientation is original_orientation
+    // rotated clockwise by the rotation.
+    enum device_orientation orientation = window->original_orientation;
+    for (drm_plane_transform_t r = rotation; r.u64 != PLANE_TRANSFORM_ROTATE_0.u64; r = PLANE_TRANSFORM_ROTATE_CCW(r)) {
+        orientation = ORIENTATION_ROTATE_CW(orientation);
+    }
+    window->orientation = orientation;
+
+    // The cursor image is pre-rotated. Rebuild it for the new rotation; this
+    // also commits the last composition so the new cursor shows right away.
+    if (window->cursor_enabled && window->set_cursor_locked != NULL) {
+        window->set_cursor_locked(window, false, false, false, POINTER_KIND_NONE, false, VEC2I(0, 0));
+    }
+
+    UNUSED struct vec2f view_size = window->view_size;
+    window_unlock(window);
+
+    LOG_DEBUG(
+        "Window rotation is now %s; view size %.0fx%.0f.\n",
+        rotation.rotate_0    ? "0"   :
+        rotation.rotate_90   ? "90"  :
+        rotation.rotate_180  ? "180" :
+                               "270",
+        view_size.x,
+        view_size.y
+    );
+    return 0;
 }
 
 double window_get_refresh_rate(struct window *window) {
@@ -1679,7 +1729,7 @@ static int kms_window_set_cursor_locked(
     }
 
     if (enabled) {
-        if (cursor == NULL || icon != cursor->icon) {
+        if (cursor == NULL || icon != cursor->icon || cursor->rotation.u64 != window->rotation.u64) {
             cursor = cursor_buffer_new(window->kms.drmdev, window->kms.pointer_icon, window->rotation);
             if (cursor == NULL) {
                 return EIO;

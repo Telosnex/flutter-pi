@@ -405,6 +405,20 @@ void user_input_destroy(struct user_input *input) {
     free(input);
 }
 
+/// The cursor in view coordinates. The cursor is clamped to display pixels
+/// 0 .. size - 1, but a rotated view maps display x = 0 to view
+/// y = width, one pixel outside the view, so clamp the result to the view's
+/// pixels too.
+static struct vec2f cursor_view_position(struct user_input *input) {
+    struct vec2f pos = transform_point(input->display_to_view_transform, VEC2F(input->cursor_x, input->cursor_y));
+    struct vec2f size = transform_point(input->view_to_display_transform_nontranslating, VEC2F(input->display_width, input->display_height));
+    double max_x = fabs(size.x) - 1;
+    double max_y = fabs(size.y) - 1;
+    pos.x = pos.x < 0 ? 0 : (pos.x > max_x ? max_x : pos.x);
+    pos.y = pos.y < 0 ? 0 : (pos.y > max_y ? max_y : pos.y);
+    return pos;
+}
+
 void user_input_set_transform(
     struct user_input *input,
     const struct mat3f *display_to_view_transform,
@@ -886,7 +900,7 @@ static int on_mouse_motion_event(struct user_input *input, struct libinput_event
     input->cursor_y = pos_display.y;
 
     // transform the cursor pos to view (flutter) coordinates.
-    pos_view = transform_point(input->display_to_view_transform, pos_display);
+    pos_view = cursor_view_position(input);
 
     if (data->has_emitted_pointer_events == false) {
         data->has_emitted_pointer_events = true;
@@ -939,7 +953,7 @@ static int on_mouse_motion_absolute_event(struct user_input *input, struct libin
     input->cursor_y = pos_display.y;
 
     // transform x & y to view (flutter) coordinates
-    pos_view = transform_point(input->display_to_view_transform, pos_display);
+    pos_view = cursor_view_position(input);
 
     if (data->has_emitted_pointer_events == false) {
         data->has_emitted_pointer_events = true;
@@ -1029,7 +1043,7 @@ static int on_mouse_button_event(struct user_input *input, struct libinput_event
 
         // since the stored coords are in display, not view coordinates,
         // we need to transform them again
-        pos_view = transform_point(input->display_to_view_transform, VEC2F(input->cursor_x, input->cursor_y));
+        pos_view = cursor_view_position(input);
 
         emit_pointer_event(
             input,
@@ -1068,7 +1082,7 @@ static int on_mouse_axis_event(struct user_input *input, struct libinput_event *
 
     // since the stored coords are in display, not view coordinates,
     // we need to transform them again
-    pos_view = transform_point(input->display_to_view_transform, VEC2F(input->cursor_x, input->cursor_y));
+    pos_view = cursor_view_position(input);
 
     bool has_x = libinput_event_pointer_has_axis(pointer_event, LIBINPUT_POINTER_AXIS_SCROLL_HORIZONTAL);
     bool has_y = libinput_event_pointer_has_axis(pointer_event, LIBINPUT_POINTER_AXIS_SCROLL_VERTICAL);

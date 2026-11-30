@@ -40,7 +40,18 @@ void webview_gpu_unref(struct webview_gpu *gpu);
 /// Release the buffer with webview_gpu_release_dmabuf(), which is the
 /// dmabuf_surface release callback. Returns EAGAIN when all buffers are on
 /// screen; drop the frame in that case.
-int webview_gpu_copy_dmabuf(struct webview_gpu *gpu, const struct webview_gpu_source *src, struct dmabuf *dmabuf_out);
+///
+/// @rotation turns the content clockwise by 0, 90, 180 or 270 degrees. For 90
+/// and 270 the output is @src->height wide and @src->width high. The display
+/// planes on the Pi cannot rotate by 90 degrees, so a rotated display needs
+/// this copy. Returns EINVAL for another angle.
+int webview_gpu_copy_dmabuf(struct webview_gpu *gpu, const struct webview_gpu_source *src, int rotation, struct dmabuf *dmabuf_out);
+
+/// The column-major 2x2 matrix that maps an output position to a source
+/// position, both centred and in the y-down image space of a DMA-BUF. Turning
+/// the content clockwise by @rotation means sampling the source rotated back.
+/// Returns false for anything but 0, 90, 180 or 270. Exposed for tests.
+bool webview_gpu_rotation_matrix(int rotation, float matrix_out[4]);
 
 void webview_gpu_release_dmabuf(struct dmabuf *dmabuf);
 

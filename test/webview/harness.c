@@ -101,7 +101,7 @@ struct flip {
 static gpointer flip_thread(gpointer p) {
     struct flip *f = p;
     g_usleep(16667);  // one 60 Hz refresh
-    f->cb(f->userdata);
+    if (f->cb != NULL) f->cb(f->userdata);
     g_free(f);
     return NULL;
 }
@@ -123,6 +123,33 @@ bool compositor_cancel_repaint(struct compositor *c, void_callback_t cb, void *d
     (void) cb;
     (void) data;
     return false;
+}
+
+// The harness display never rotates.
+void compositor_get_view_geometry(struct compositor *c, struct view_geometry *geometry_out) {
+    (void) c;
+    memset(geometry_out, 0, sizeof *geometry_out);
+    geometry_out->rotation = PLANE_TRANSFORM_ROTATE_0;
+}
+struct listener *compositor_listen_rotation(struct compositor *c, listener_cb_t notify, void_callback_t destroy, void *userdata) {
+    (void) c;
+    (void) notify;
+    (void) destroy;
+    (void) userdata;
+    return NULL;  // No listener kept: the caller drops the reference it passed.
+}
+int compositor_unlisten_rotation(struct compositor *c, struct listener *listener) {
+    (void) c;
+    (void) listener;
+    return 0;
+}
+struct dmabuf_surface_buffer *dmabuf_surface_ref_newest(struct dmabuf_surface *s, struct dmabuf *dmabuf_out) {
+    (void) s;
+    (void) dmabuf_out;
+    return NULL;
+}
+void dmabuf_surface_buffer_unref(struct dmabuf_surface_buffer *buffer) {
+    (void) buffer;
 }
 
 /* ---- helpers ---- */

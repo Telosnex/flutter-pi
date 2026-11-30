@@ -28,6 +28,8 @@ struct view_geometry {
     struct mat3f display_to_view_transform;
     struct mat3f view_to_display_transform;
     double device_pixel_ratio;
+    /// Clockwise rotation of the view on the display. Only a rotation, no reflection.
+    drm_plane_transform_t rotation;
 };
 
 enum renderer_type { kOpenGL_RendererType, kVulkan_RendererType };
@@ -144,6 +146,21 @@ bool window_cancel_repaint(struct window *window, void_callback_t on_scanout, vo
  * @return struct view_geometry
  */
 struct view_geometry window_get_view_geometry(struct window *window);
+
+/**
+ * @brief Changes the clockwise rotation of the view on the display while the app runs.
+ *
+ * Updates the view size, both view transforms, the orientation and the cursor image.
+ * The display size and the device pixel ratio do not change. The next Flutter frame
+ * reads the new transform (see the engine surface transformation callback).
+ *
+ * The caller must send Flutter the new view size and give user input the new
+ * transforms; flutterpi_set_rotation does both.
+ *
+ * @param rotation PLANE_TRANSFORM_ROTATE_0, _90, _180 or _270.
+ * @return int 0, or EINVAL if @p rotation is not exactly one of those.
+ */
+int window_set_rotation(struct window *window, drm_plane_transform_t rotation);
 
 /**
  * @brief Returns the vertical refresh rate of the chosen mode & display.

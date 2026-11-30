@@ -18,4 +18,12 @@
 #define FLUTTER_PLATFORM_VIEWS_CHANNEL "flutter/platform_views"
 #define FLUTTER_MOUSECURSOR_CHANNEL "flutter/mousecursor"
 
+/// Telosnex display channel, StandardMethodCodec.
+///   getRotation() -> {"rotation": int, "canRotate": bool}
+///   setRotation(int degrees) -> null
+/// Degrees are clockwise: 0, 90, 180 or 270. canRotate is false before the
+/// first frame and with an engine that cannot rotate at runtime; setRotation
+/// then fails with "unsupported".
+#define TELOSNEX_DISPLAY_CHANNEL "telosnex/flutter_pi/display"
+
 #endif

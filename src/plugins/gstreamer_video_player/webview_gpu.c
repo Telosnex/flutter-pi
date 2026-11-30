@@ -89,7 +89,7 @@ struct webview_gpu {
 
     bool gl_ready;
     GLuint program, vbo;
-    GLint attr_pos, uni_tex;
+    GLint attr_pos, uni_tex, uni_rotation;
 
     struct slot slots[N_SLOTS];
     struct source_entry sources[N_SOURCE_CACHE];
@@ -296,13 +296,38 @@ static void webview_gpu_destroy(struct webview_gpu *gpu) {
     free(gpu);
 }
 
+// The source texture and the scanout framebuffer both have the first memory
+// row at coordinate 0, so pos and uv share a y-down image space. rotation maps
+// an output position back to the source position it shows.
 static const char *kVertexShader =
     "attribute vec2 pos;\n"
+    "uniform mat2 rotation;\n"
     "varying vec2 uv;\n"
     "void main() {\n"
-    "  uv = pos * 0.5 + 0.5;\n"
+    "  uv = (rotation * pos) * 0.5 + 0.5;\n"
     "  gl_Position = vec4(pos, 0.0, 1.0);\n"
     "}\n";
+
+bool webview_gpu_rotation_matrix(int rotation, float matrix_out[4]) {
+    // Columns: the source position for output (1, 0), then for output (0, 1).
+    // Clockwise in y-down space takes (x, y) to (-y, x); its inverse takes
+    // (x, y) to (y, -x).
+    static const float k0[4] = { 1, 0, 0, 1 };
+    static const float k90[4] = { 0, -1, 1, 0 };
+    static const float k180[4] = { -1, 0, 0, -1 };
+    static const float k270[4] = { 0, 1, -1, 0 };
+    const float *m;
+
+    switch (rotation) {
+        case 0: m = k0; break;
+        case 90: m = k90; break;
+        case 180: m = k180; break;
+        case 270: m = k270; break;
+        default: return false;
+    }
+    memcpy(matrix_out, m, sizeof k0);
+    return true;
+}
 
 static const char *kFragmentShader =
     "precision mediump float;\n"
@@ -354,6 +379,7 @@ static bool ensure_gl(struct webview_gpu *gpu) {
     }
     gpu->attr_pos = glGetAttribLocation(gpu->program, "pos");
     gpu->uni_tex = glGetUniformLocation(gpu->program, "tex");
+    gpu->uni_rotation = glGetUniformLocation(gpu->program, "rotation");
     glGenBuffers(1, &gpu->vbo);
     glBindBuffer(GL_ARRAY_BUFFER, gpu->vbo);
     glBufferData(GL_ARRAY_BUFFER, sizeof quad, quad, GL_STATIC_DRAW);
@@ -501,6 +527,7 @@ static int copy_common(
     int width,
     int height,
     const struct webview_gpu_source *src,
+    const float rotation_matrix[4],
     struct dmabuf *dmabuf_out
 ) {
     struct slot *slot = NULL;
@@ -563,6 +590,7 @@ static int copy_common(
     glActiveTexture(GL_TEXTURE0);
     glBindTexture(GL_TEXTURE_2D, texture);
     glUniform1i(gpu->uni_tex, 0);
+    glUniformMatrix2fv(gpu->uni_rotation, 1, GL_FALSE, rotation_matrix);
     glBindBuffer(GL_ARRAY_BUFFER, gpu->vbo);
     glEnableVertexAttribArray((GLuint) gpu->attr_pos);
     glVertexAttribPointer((GLuint) gpu->attr_pos, 2, GL_FLOAT, GL_FALSE, 0, NULL);
@@ -647,11 +675,19 @@ out_unlock:
     return ok;
 }
 
-int webview_gpu_copy_dmabuf(struct webview_gpu *gpu, const struct webview_gpu_source *src, struct dmabuf *dmabuf_out) {
+int webview_gpu_copy_dmabuf(struct webview_gpu *gpu, const struct webview_gpu_source *src, int rotation, struct dmabuf *dmabuf_out) {
+    float rotation_matrix[4];
+
     if (src == NULL || src->fd < 0 || src->width <= 0 || src->height <= 0) {
         return EINVAL;
     }
-    return copy_common(gpu, src->width, src->height, src, dmabuf_out);
+    if (!webview_gpu_rotation_matrix(rotation, rotation_matrix)) {
+        return EINVAL;
+    }
+    if (rotation == 90 || rotation == 270) {
+        return copy_common(gpu, src->height, src->width, src, rotation_matrix, dmabuf_out);
+    }
+    return copy_common(gpu, src->width, src->height, src, rotation_matrix, dmabuf_out);
 }
 
 void webview_gpu_release_dmabuf(struct dmabuf *dmabuf) {

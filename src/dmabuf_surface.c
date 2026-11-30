@@ -187,6 +187,29 @@ void dmabuf_surface_clear(struct dmabuf_surface *s) {
         refcounted_dmabuf_unref(buffer);
 }
 
+struct dmabuf_surface_buffer *dmabuf_surface_ref_newest(struct dmabuf_surface *s, struct dmabuf *dmabuf_out) {
+    struct refcounted_dmabuf *buffer;
+
+    ASSERT_NOT_NULL(s);
+    ASSERT_NOT_NULL(dmabuf_out);
+
+    surface_lock(CAST_SURFACE_UNCHECKED(s));
+    buffer = s->next_buf != NULL ? refcounted_dmabuf_ref(s->next_buf) : NULL;
+    surface_unlock(CAST_SURFACE_UNCHECKED(s));
+
+    if (buffer != NULL) {
+        *dmabuf_out = buffer->buf;
+    }
+    return (struct dmabuf_surface_buffer *) buffer;
+}
+
+void dmabuf_surface_buffer_unref(struct dmabuf_surface_buffer *buffer) {
+    if (buffer != NULL) {
+        // May release the buffer to its producer on this thread.
+        refcounted_dmabuf_unref((struct refcounted_dmabuf *) buffer);
+    }
+}
+
 static void dmabuf_surface_deinit(struct surface *s) {
     dmabuf_surface_clear(CAST_THIS_UNCHECKED(s));
     texture_destroy(CAST_THIS_UNCHECKED(s)->texture);

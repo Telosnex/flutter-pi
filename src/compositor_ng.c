@@ -130,6 +130,9 @@ struct compositor {
     FlutterCompositor flutter_compositor;
 
     struct vec2f cursor_pos;
+
+    /// Notified (argument NULL) after the rotation changed.
+    struct notifier rotation_notifier;
 };
 
 struct platform_view_with_id {
@@ -158,6 +161,11 @@ MUST_CHECK struct compositor *compositor_new(struct tracer *tracer, struct windo
         goto fail_free_compositor;
     }
 
+    ok = change_notifier_init(&compositor->rotation_notifier);
+    if (ok != 0) {
+        goto fail_destroy_mutex;
+    }
+
     util_dynarray_init(&compositor->views);
 
     compositor->n_refs = REFCOUNT_INIT_1;
@@ -178,6 +186,9 @@ MUST_CHECK struct compositor *compositor_new(struct tracer *tracer, struct windo
     compositor->cursor_pos = VEC2F(0, 0);
     return compositor;
 
+fail_destroy_mutex:
+    pthread_mutex_destroy(&compositor->mutex);
+
 fail_free_compositor:
     free(compositor);
 
@@ -190,6 +201,7 @@ void compositor_destroy(struct compositor *compositor) {
         surface_unref(view->surface);
     }
     util_dynarray_fini(&compositor->views);
+    notifier_deinit(&compositor->rotation_notifier);
     tracer_unref(compositor->tracer);
     window_unref(compositor->main_window);
     pthread_mutex_destroy(&compositor->mutex);
@@ -202,6 +214,33 @@ DEFINE_STATIC_LOCK_OPS(compositor, mutex)
 
 void compositor_get_view_geometry(struct compositor *compositor, struct view_geometry *view_geometry_out) {
     *view_geometry_out = window_get_view_geometry(compositor->main_window);
+}
+
+int compositor_set_rotation(struct compositor *compositor, drm_plane_transform_t rotation) {
+    int ok;
+
+    ASSERT_NOT_NULL(compositor);
+
+    ok = window_set_rotation(compositor->main_window, rotation);
+    if (ok != 0) {
+        return ok;
+    }
+
+    // The window now has the new rotation, so a listener that reads the
+    // geometry sees it. The argument is NULL: a change notifier keeps the
+    // last argument and passes it to new listeners as well.
+    notifier_notify(&compositor->rotation_notifier, NULL);
+    return 0;
+}
+
+struct listener *compositor_listen_rotation(struct compositor *compositor, listener_cb_t notify, void_callback_t destroy, void *userdata) {
+    ASSERT_NOT_NULL(compositor);
+    return notifier_listen(&compositor->rotation_notifier, notify, destroy, userdata);
+}
+
+int compositor_unlisten_rotation(struct compositor *compositor, struct listener *listener) {
+    ASSERT_NOT_NULL(compositor);
+    return notifier_unlisten(&compositor->rotation_notifier, listener);
 }
 
 ATTR_PURE double compositor_get_refresh_rate(struct compositor *compositor) {
@@ -590,16 +629,18 @@ void compositor_set_cursor(
 
         struct view_geometry viewgeo = window_get_view_geometry(compositor->main_window);
 
+        // The cursor plane position is in display coordinates (the delta is
+        // already transformed), so clamp to the display, not the rotated view.
         if (compositor->cursor_pos.x < 0.0f) {
             compositor->cursor_pos.x = 0.0f;
-        } else if (compositor->cursor_pos.x > viewgeo.view_size.x) {
-            compositor->cursor_pos.x = viewgeo.view_size.x;
+        } else if (compositor->cursor_pos.x > viewgeo.display_size.x) {
+            compositor->cursor_pos.x = viewgeo.display_size.x;
         }
 
         if (compositor->cursor_pos.y < 0.0f) {
             compositor->cursor_pos.y = 0.0f;
-        } else if (compositor->cursor_pos.y > viewgeo.view_size.y) {
-            compositor->cursor_pos.y = viewgeo.view_size.y;
+        } else if (compositor->cursor_pos.y > viewgeo.display_size.y) {
+            compositor->cursor_pos.y = viewgeo.display_size.y;
         }
     }
 

@@ -28,6 +28,9 @@
 #include "compositor_ng.h"
 #include "dmabuf_surface.h"
 #include "modesetting.h"
+#include "notifier_listener.h"
+#include "pixel_format.h"
+#include "window.h"
 #include "plugins/gstreamer_video_player/webview_gpu.h"
 #include "util/logging.h"
 
@@ -75,6 +78,13 @@ struct webview_direct {
     bool waiting_on_screen;
     GSource *waiting_timeout;
     struct frame_completion *waiting_completion;
+
+    /// Clockwise degrees already turned into the newest buffer this view
+    /// pushed to its surface. WebKit thread only.
+    int pushed_rotation;
+    /// Display rotation listener; holds a view reference. Set in
+    /// webview_direct_new, removed in webview_direct_destroy.
+    struct listener *rotation_listener;
 
     // Latest coalesced pointer move, guarded by move_lock.
     GMutex move_lock;
@@ -152,6 +162,18 @@ struct scanout_hold {
 };
 
 static GMainContext *webkit_context(void);
+
+/// The display rotation in clockwise degrees. WebKit renders in view
+/// orientation, so a frame must turn by this much to match the Flutter view.
+static int display_rotation(struct webview_direct *view) {
+    struct view_geometry geometry;
+
+    compositor_get_view_geometry(view->compositor, &geometry);
+    return geometry.rotation.rotate_90  ? 90 :
+           geometry.rotation.rotate_180 ? 180 :
+           geometry.rotation.rotate_270 ? 270 :
+                                          0;
+}
 
 static gboolean release_scanout_on_thread(void *userdata) {
     struct scanout_hold *hold = userdata;
@@ -301,7 +323,11 @@ static bool present_frame(struct webview_direct *view, WPEBuffer *buffer) {
         LOG_STATS("first frame after %.0f ms\n", (view->first_frame_us - view->created_us) / 1000.0);
     }
 
-    if (try_scanout(view, buffer, dmabuf_buffer, fd)) {
+    // The Pi's planes cannot turn a buffer by 90 degrees, so a rotated
+    // display always takes the copy, which turns the frame.
+    int rotation = display_rotation(view);
+    if (rotation == 0 && try_scanout(view, buffer, dmabuf_buffer, fd)) {
+        view->pushed_rotation = 0;
         view->stats_scanout++;
         log_frame_stats(view, g_get_monotonic_time() - fence_start);
         return true;
@@ -320,11 +346,13 @@ static bool present_frame(struct webview_direct *view, WPEBuffer *buffer) {
             .offset = wpe_buffer_dma_buf_get_offset(dmabuf_buffer, 0),
             .modifier = wpe_buffer_dma_buf_get_modifier(dmabuf_buffer),
         },
+        rotation,
         &dmabuf
     );
     if (ok == 0) {
         ok = dmabuf_surface_push_dmabuf(view->surface, &dmabuf, webview_gpu_release_dmabuf);
         if (ok != 0) webview_gpu_release_dmabuf(&dmabuf);
+        else view->pushed_rotation = rotation;
     } else if (ok != EAGAIN && view->n_copy_failures++ == 0) {
         LOG_ERROR("Could not copy the webview frame on the GPU: %s\n", strerror(ok));
     }
@@ -718,6 +746,76 @@ struct create_args {
     const char *location;
 };
 
+/// Turns the newest pushed frame to the current display rotation, so the page
+/// shows right without waiting for WebKit. WebKit draws again only when the
+/// page changes; at 180 degrees the size stays the same, so a still page would
+/// otherwise stay upside down. At 90 and 270 degrees Flutter also resizes the
+/// view, and WebKit's next frame then has the new size.
+static gboolean rotate_on_thread(void *userdata) {
+    struct webview_direct *view = userdata;
+    struct dmabuf_surface_buffer *newest;
+    struct dmabuf shown, turned;
+    int rotation, delta, ok;
+
+    if (view->web_view == NULL) return G_SOURCE_REMOVE;
+
+    rotation = display_rotation(view);
+    if (rotation == view->pushed_rotation) return G_SOURCE_REMOVE;
+
+    newest = dmabuf_surface_ref_newest(view->surface, &shown);
+    if (newest == NULL) {
+        // Nothing on screen yet; the first frame gets the new rotation.
+        return G_SOURCE_REMOVE;
+    }
+
+    delta = (rotation - view->pushed_rotation + 360) % 360;
+    ok = webview_gpu_copy_dmabuf(
+        view->gpu,
+        &(struct webview_gpu_source){
+            .width = shown.width,
+            .height = shown.height,
+            .fourcc = get_pixfmt_info(shown.format)->drm_format,
+            .fd = shown.fds[0],
+            .stride = (uint32_t) shown.strides[0],
+            .offset = (uint32_t) shown.offsets[0],
+            .modifier = shown.has_modifiers ? shown.modifiers[0] : DRM_FORMAT_MOD_INVALID,
+        },
+        delta,
+        &turned
+    );
+    // The copy has finished reading the frame.
+    dmabuf_surface_buffer_unref(newest);
+    if (ok != 0) {
+        LOG_ERROR("webview: could not turn the shown frame by %d degrees: %s\n", delta, strerror(ok));
+        return G_SOURCE_REMOVE;
+    }
+
+    ok = dmabuf_surface_push_dmabuf(view->surface, &turned, webview_gpu_release_dmabuf);
+    if (ok != 0) {
+        webview_gpu_release_dmabuf(&turned);
+        return G_SOURCE_REMOVE;
+    }
+    view->pushed_rotation = rotation;
+
+    // Put it on screen even if Flutter has nothing new to draw. EAGAIN (no
+    // frame yet) and EBUSY are fine: the next frame shows it.
+    compositor_request_repaint(view->compositor, NULL, NULL);
+    return G_SOURCE_REMOVE;
+}
+
+static void view_unref_void(void *userdata) {
+    view_unref(userdata);
+}
+
+/// Any thread: the thread that changed the rotation.
+static enum listener_return on_rotation_changed(void *arg, void *userdata) {
+    struct webview_direct *view = userdata;
+    (void) arg;
+
+    g_main_context_invoke_full(webkit_context(), G_PRIORITY_HIGH, rotate_on_thread, view_ref(view), view_unref_void);
+    return kNoAction;
+}
+
 static gboolean create_on_thread(void *userdata) {
     struct create_args *args = userdata;
     struct webview_direct *view = args->view;
@@ -803,6 +901,14 @@ struct webview_direct *webview_direct_new(
         view_unref(view);
         return NULL;
     }
+
+    // Without the listener a still page keeps its old rotation until it
+    // changes; the view still works.
+    view->rotation_listener = compositor_listen_rotation(compositor, on_rotation_changed, view_unref_void, view_ref(view));
+    if (view->rotation_listener == NULL) {
+        view_unref(view);  // The listener's reference.
+        LOG_ERROR("webview direct: could not listen for display rotation.\n");
+    }
     return view;
 }
 
@@ -843,6 +949,12 @@ static gboolean destroy_on_thread(void *userdata) {
 
 void webview_direct_destroy(struct webview_direct *view) {
     if (view == NULL) return;
+    if (view->rotation_listener != NULL) {
+        // Drops the listener's reference. A queued rotate task keeps its own
+        // and does nothing once destroy_on_thread has run.
+        compositor_unlisten_rotation(view->compositor, view->rotation_listener);
+        view->rotation_listener = NULL;
+    }
     call_sync(destroy_on_thread, view);
     view_unref(view);
 }
