@@ -11,8 +11,10 @@
 
 #include <fcntl.h>
 #include <sys/mman.h>
+#include <sys/socket.h>
 #include <unistd.h>
 
+#include <arpa/inet.h>
 #include <dirent.h>
 #include <gbm.h>
 #include <gst/gst.h>
@@ -24,6 +26,7 @@
 #include "modesetting.h"
 #include "plugins/gstreamer_video_player/webview_direct.h"
 #include "plugins/gstreamer_video_player/webview_gpu.h"
+#include "window.h"
 
 /* ---- stub surface: one frame on screen, release the previous one ---- */
 struct dmabuf_surface {
@@ -203,6 +206,7 @@ struct gview {
     struct webview_direct *direct;
     unsigned id;
     atomic_uint expected_document, loaded_document, failed_document;
+    atomic_bool load_cancelled;
 };
 static atomic_int configured;
 static void on_load(WebKitWebView *wv, WebKitLoadEvent event, gpointer userdata) {
@@ -232,6 +236,8 @@ static gboolean on_load_failed(WebKitWebView *wv, WebKitLoadEvent event, const c
     (void) event;
     struct gview *g = userdata;
     printf("  LOAD FAILED view=%u uri=%s: %s\n", g->id, uri, error->message);
+    if (g_error_matches(error, WEBKIT_NETWORK_ERROR, WEBKIT_NETWORK_ERROR_CANCELLED))
+        atomic_store(&g->load_cancelled, true);
     atomic_store(&g->failed_document, atomic_load(&g->expected_document));
     return FALSE;
 }
@@ -312,6 +318,56 @@ static void gv_free(struct gview *g) {
     webview_direct_destroy(g->direct);  // Disconnects load handlers by userdata.
     printf("  CLOSE view=%u\n", g->id);
     g_free(g);
+}
+
+static void set_flag(void *userdata) {
+    atomic_store((atomic_bool *) userdata, true);
+}
+static bool wait_flag(atomic_bool *flag, int timeout_ms, const char *what) {
+    gint64 end = g_get_monotonic_time() + timeout_ms * 1000LL;
+    while (!atomic_load(flag) && g_get_monotonic_time() < end)
+        g_usleep(5000);
+    bool ok = atomic_load(flag);
+    printf("  %s %s\n", ok ? "PASS" : "FAIL", what);
+    if (!ok)
+        failures++;
+    return ok;
+}
+/* The server accepts the request but never answers, so the load has no document.
+ * This checks the direct backend's stop path and its completion callback. The
+ * first page here is not an HTTP site, so window.stop() can pass this too; it
+ * fails only when the pending page is on another site than the current one. */
+static void stop_regression(struct gview *g) {
+    static atomic_bool requested, stopped;
+    atomic_store(&requested, false);
+    atomic_store(&stopped, false);
+    atomic_store(&g->load_cancelled, false);
+    struct sockaddr_in address = { .sin_family = AF_INET, .sin_addr.s_addr = htonl(INADDR_LOOPBACK) };
+    socklen_t size = sizeof address;
+    int server = socket(AF_INET, SOCK_STREAM | SOCK_CLOEXEC, 0);
+    struct timeval timeout = { .tv_sec = 5 };
+    if (server < 0 || setsockopt(server, SOL_SOCKET, SO_RCVTIMEO, &timeout, sizeof timeout) != 0 ||
+        bind(server, (struct sockaddr *) &address, size) != 0 || listen(server, 4) != 0 ||
+        getsockname(server, (struct sockaddr *) &address, &size) != 0) {
+        printf("  FAIL stalled server: %s\n", strerror(errno));
+        failures++;
+        if (server >= 0)
+            close(server);
+        return;
+    }
+    char *url = g_strdup_printf("http://127.0.0.1:%d/stalled", ntohs(address.sin_port));
+    webview_direct_load_url(g->direct, url);
+    g_free(url);
+    int client = accept(server, NULL, NULL);
+    atomic_store(&requested, client >= 0);
+    if (wait_flag(&requested, 0, "stalled load reaches the server")) {
+        webview_direct_stop_loading(g->direct, set_flag, &stopped);
+        wait_flag(&stopped, 2000, "stop_loading reports completion");
+        wait_flag(&g->load_cancelled, 5000, "stop_loading cancels a load with no document");
+    }
+    if (client >= 0)
+        close(client);
+    close(server);
 }
 
 /* Real WPE viewport + frame-size regression, without changing the app service. */
@@ -581,6 +637,9 @@ int main(int argc, char **argv) {
         gv_load(v, PAGE);
         wait_pixel(&surface, 0x0000FF, 5000, "navigate away from video (blue)");
     }
+
+    printf("== stop a stalled load\n");
+    stop_regression(v);
 
     printf("== input-to-screen latency, 40 clicks\n");
     gv_load(v, LAT);

@@ -1107,6 +1107,34 @@ int webview_direct_run_javascript(struct webview_direct *view, const char *sourc
     return queue_page_task(view, kRunJavaScript, g_strdup(source), NULL);
 }
 
+struct stop_task {
+    struct webview_direct *view;
+    void (*done)(void *userdata);
+    void *userdata;
+};
+
+static gboolean run_stop_task(void *userdata) {
+    struct stop_task *task = userdata;
+    if (task->view->web_view != NULL) webkit_web_view_stop_loading(task->view->web_view);
+    task->done(task->userdata);
+    return G_SOURCE_REMOVE;
+}
+
+static void destroy_stop_task(void *userdata) {
+    struct stop_task *task = userdata;
+    view_unref(task->view);
+    g_free(task);
+}
+
+int webview_direct_stop_loading(struct webview_direct *view, void (*done)(void *userdata), void *userdata) {
+    struct stop_task *task = g_new0(struct stop_task, 1);
+    task->view = view_ref(view);
+    task->done = done;
+    task->userdata = userdata;
+    g_main_context_invoke_full(shared.context, G_PRIORITY_DEFAULT, run_stop_task, task, destroy_stop_task);
+    return 0;
+}
+
 int webview_direct_add_user_script(struct webview_direct *view, const char *source) {
     return queue_page_task(view, kAddUserScript, g_strdup(source), NULL);
 }

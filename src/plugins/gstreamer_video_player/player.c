@@ -2007,6 +2007,13 @@ int gstplayer_web_run_javascript(struct gstplayer *player, const char *source) {
     return webview_direct_run_javascript(player->webview_direct, source);
 }
 
+int gstplayer_web_stop_loading(struct gstplayer *player, void (*done)(void *userdata), void *userdata) {
+    ASSERT_NOT_NULL(player);
+    ASSERT_NOT_NULL(done);
+    if (player->webview_direct == NULL) return EOPNOTSUPP;
+    return webview_direct_stop_loading(player->webview_direct, done, userdata);
+}
+
 int gstplayer_web_respond_to_handler(
     struct gstplayer *player,
     uint32_t call_id,

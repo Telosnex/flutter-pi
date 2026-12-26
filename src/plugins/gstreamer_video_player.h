@@ -210,6 +210,9 @@ int gstplayer_send_navigation_event(struct gstplayer *player, GstEvent *event);
 int gstplayer_web_load_url(struct gstplayer *player, const char *url);
 int gstplayer_web_load_bytes(struct gstplayer *player, const uint8_t *data, size_t size);
 int gstplayer_web_run_javascript(struct gstplayer *player, const char *source);
+/// On success, @done is called exactly once on the WebKit thread, after WebKit
+/// has been told to stop. It is not called if this returns an error.
+int gstplayer_web_stop_loading(struct gstplayer *player, void (*done)(void *userdata), void *userdata);
 int gstplayer_web_resize(struct gstplayer *player, int width, int height);
 int gstplayer_web_respond_to_handler(
     struct gstplayer *player,

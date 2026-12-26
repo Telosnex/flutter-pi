@@ -1948,6 +1948,24 @@ static int on_web_run_javascript_v2(
     return platch_respond_success_std(responsehandle, &STDNULL);
 }
 
+static void on_web_loading_stopped(void *userdata) {
+    // Runs on the WebKit thread; the response is posted to the platform thread.
+    platch_respond_success_std(userdata, &STDNULL);
+}
+
+static int on_web_stop_loading_v2(const struct raw_std_value *arg, FlutterPlatformMessageResponseHandle *responsehandle) {
+    struct gstplayer *player;
+    int ok;
+
+    ok = check_arg_is_minimum_sized_list(arg, 1, responsehandle);
+    if (ok != 0) return 0;
+    player = get_player_from_v2_list_arg(arg, responsehandle);
+    if (player == NULL) return 0;
+    ok = gstplayer_web_stop_loading(player, on_web_loading_stopped, responsehandle);
+    if (ok != 0) return platch_respond_native_error_std(responsehandle, ok);
+    return 0;
+}
+
 static int on_web_handler_response_v2(
     const struct raw_std_value *arg,
     FlutterPlatformMessageResponseHandle *responsehandle
@@ -2120,6 +2138,8 @@ static int on_receive_method_channel_v2(char *channel, struct platch_obj *object
         return on_web_load_bytes_v2(arg, responsehandle);
     } else if (raw_std_string_equals(method, "webRunJavaScript")) {
         return on_web_run_javascript_v2(arg, responsehandle);
+    } else if (raw_std_string_equals(method, "webStopLoading")) {
+        return on_web_stop_loading_v2(arg, responsehandle);
     } else if (raw_std_string_equals(method, "webHandlerResponse")) {
         return on_web_handler_response_v2(arg, responsehandle);
     } else if (raw_std_string_equals(method, "webSetDelegates")) {

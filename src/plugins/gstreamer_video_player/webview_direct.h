@@ -52,6 +52,10 @@ void webview_direct_destroy(struct webview_direct *view);
 int webview_direct_load_url(struct webview_direct *view, const char *url);
 int webview_direct_load_bytes(struct webview_direct *view, const uint8_t *data, size_t size);
 int webview_direct_run_javascript(struct webview_direct *view, const char *source);
+/// Stops the current load, including one that has no document yet. @done is
+/// called exactly once on the WebKit thread, after WebKit has been told to stop
+/// or if the view has closed.
+int webview_direct_stop_loading(struct webview_direct *view, void (*done)(void *userdata), void *userdata);
 /// Adds a document-start script for all frames. It applies to documents loaded
 /// afterwards, not the current one.
 int webview_direct_add_user_script(struct webview_direct *view, const char *source);

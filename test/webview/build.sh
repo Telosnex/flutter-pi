@@ -9,5 +9,5 @@ ${CC:-cc} -O2 -g -std=gnu17 -DNDEBUG -DWPE_ENABLE_XKB=1 \
     -I"$build" -I"$root/src" -I"$root/third_party/flutter_embedder_header/include" \
     $(pkg-config --cflags $pkgs) "$root/test/webview/harness.c" \
     "$root/src/plugins/gstreamer_video_player/webview_direct.c" \
-    "$root/src/plugins/gstreamer_video_player/webview_gpu.c" \
+    "$root/src/plugins/gstreamer_video_player/webview_gpu.c" "$root/src/pixel_format.c" \
     -o "$build/webview-harness" $(pkg-config --libs $pkgs) -lpthread -lm
