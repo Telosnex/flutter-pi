@@ -56,6 +56,12 @@ int webview_direct_run_javascript(struct webview_direct *view, const char *sourc
 /// called exactly once on the WebKit thread, after WebKit has been told to stop
 /// or if the view has closed.
 int webview_direct_stop_loading(struct webview_direct *view, void (*done)(void *userdata), void *userdata);
+/// Removes all website data (cookies, storage, caches) of the session that
+/// every view shares. It needs no view. Close the views first: an open page can
+/// write new data. On success, @done is called exactly once on the WebKit
+/// thread, after WebKit has removed the data; @error is NULL, or says why it
+/// failed. @done is not called if this returns an error.
+int webview_direct_clear_data(void (*done)(const char *error, void *userdata), void *userdata);
 /// Adds a document-start script for all frames. It applies to documents loaded
 /// afterwards, not the current one.
 int webview_direct_add_user_script(struct webview_direct *view, const char *source);

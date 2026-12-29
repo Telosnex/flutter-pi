@@ -370,6 +370,89 @@ static void stop_regression(struct gview *g) {
     close(server);
 }
 
+/* A site that is red if a cookie or local storage of an earlier visit is
+ * there, else green, and then writes both. */
+static gpointer site_thread(gpointer userdata) {
+    static const char *body =
+        "<body><script>"
+        "var seen=document.cookie.includes('login=1')||localStorage.getItem('login')=='1';"
+        "document.body.style.background=seen?'rgb(255,0,0)':'rgb(0,255,0)';"
+        "document.cookie='login=1;max-age=99999';localStorage.setItem('login','1');"
+        "</script></body>";
+    int server = GPOINTER_TO_INT(userdata), client;
+    while ((client = accept(server, NULL, NULL)) >= 0) {
+        char request[4096];
+        if (read(client, request, sizeof request) > 0)
+            dprintf(
+                client,
+                "HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nCache-Control: no-store\r\n"
+                "Connection: close\r\nContent-Length: %zu\r\n\r\n%s",
+                strlen(body),
+                body
+            );
+        close(client);
+    }
+    return NULL;
+}
+static void on_cleared(const char *error, void *userdata) {
+    if (error)
+        printf("  clear_data: %s\n", error);
+    atomic_store((atomic_int *) userdata, error ? 2 : 1);
+}
+static void clear_data_regression(struct dmabuf_surface *surface) {
+    static atomic_int cleared;
+    atomic_store(&cleared, 0);
+    struct sockaddr_in address = { .sin_family = AF_INET, .sin_addr.s_addr = htonl(INADDR_LOOPBACK) };
+    socklen_t size = sizeof address;
+    int server = socket(AF_INET, SOCK_STREAM | SOCK_CLOEXEC, 0);
+    if (server < 0 || bind(server, (struct sockaddr *) &address, size) != 0 || listen(server, 4) != 0 ||
+        getsockname(server, (struct sockaddr *) &address, &size) != 0) {
+        printf("  FAIL data site: %s\n", strerror(errno));
+        failures++;
+        if (server >= 0)
+            close(server);
+        return;
+    }
+    GThread *thread = g_thread_new("data-site", site_thread, GINT_TO_POINTER(server));
+    char *url = g_strdup_printf("http://127.0.0.1:%d/", ntohs(address.sin_port));
+    static const struct {
+        guint32 pixel;
+        const char *what;
+    } visits[] = {
+        { 0x00FF00, "first visit has no data (green)" },
+        { 0xFF0000, "a new view has the data of the first visit (red)" },
+        { 0x00FF00, "clear_data removed the data (green)" },
+    };
+    for (int i = 0; i < 3; i++) {
+        if (i == 2) {
+            // No view is open, as at a sign-out.
+            int ok = webview_direct_clear_data(on_cleared, &cleared);
+            gint64 end = g_get_monotonic_time() + 10000000;
+            while (ok == 0 && !atomic_load(&cleared) && g_get_monotonic_time() < end)
+                g_usleep(5000);
+            bool pass = atomic_load(&cleared) == 1;
+            printf("  %s clear_data reports success\n", pass ? "PASS" : "FAIL");
+            if (!pass)
+                failures++;
+        }
+        struct gview *g = gv_new(640, 480);
+        if (!g) {
+            printf("  FAIL create for visit %d\n", i);
+            failures++;
+            break;
+        }
+        webview_direct_load_url(g->direct, url);
+        wait_pixel(surface, visits[i].pixel, 5000, visits[i].what);
+        g_usleep(300000);  // Let WebKit store what the page wrote.
+        gv_free(g);
+        surface_clear(surface);
+    }
+    g_free(url);
+    shutdown(server, SHUT_RDWR);
+    g_thread_join(thread);
+    close(server);
+}
+
 /* Real WPE viewport + frame-size regression, without changing the app service. */
 static bool wait_size(struct dmabuf_surface *s, unsigned width, unsigned height) {
     gint64 end = g_get_monotonic_time() + 5000000;
@@ -588,6 +671,14 @@ int main(int argc, char **argv) {
         return failures ? 2 : 0;
     }
 
+    if (getenv("HARNESS_CLEAR_DATA_ONLY")) {
+        clear_data_regression(&surface);
+        g_usleep(200000);
+        webview_gpu_unref(gpu);
+        printf("%s: clear data, %d failures\n", failures ? "FAILED" : "PASSED", failures);
+        return failures ? 2 : 0;
+    }
+
     printf("== functional (%dx%d)\n", w, h);
     struct gview *v;
     if (getenv("HARNESS_LIFECYCLE"))
@@ -715,6 +806,9 @@ int main(int argc, char **argv) {
         } else
             printf("  PASS web process exited %.0f ms after close; children now %ld KB\n", gone, r);
     }
+
+    printf("== clear website data\n");
+    clear_data_regression(&surface);
 
 cycles:
     printf("== %d open/close cycles (half closed mid-animation)\n", cycles);

@@ -1966,6 +1966,22 @@ static int on_web_stop_loading_v2(const struct raw_std_value *arg, FlutterPlatfo
     return 0;
 }
 
+static void on_web_data_cleared(const char *error, void *userdata) {
+    // Runs on the WebKit thread; the response is posted to the platform thread.
+    if (error == NULL) {
+        platch_respond_success_std(userdata, &STDNULL);
+    } else {
+        platch_respond_error_std(userdata, "clear-failed", (char *) error, &STDNULL);
+    }
+}
+
+static int on_web_clear_data_v2(const struct raw_std_value *arg, FlutterPlatformMessageResponseHandle *responsehandle) {
+    (void) arg;
+    int ok = gstplayer_web_clear_data(on_web_data_cleared, responsehandle);
+    if (ok != 0) return platch_respond_native_error_std(responsehandle, ok);
+    return 0;
+}
+
 static int on_web_handler_response_v2(
     const struct raw_std_value *arg,
     FlutterPlatformMessageResponseHandle *responsehandle
@@ -2140,6 +2156,8 @@ static int on_receive_method_channel_v2(char *channel, struct platch_obj *object
         return on_web_run_javascript_v2(arg, responsehandle);
     } else if (raw_std_string_equals(method, "webStopLoading")) {
         return on_web_stop_loading_v2(arg, responsehandle);
+    } else if (raw_std_string_equals(method, "webClearData")) {
+        return on_web_clear_data_v2(arg, responsehandle);
     } else if (raw_std_string_equals(method, "webHandlerResponse")) {
         return on_web_handler_response_v2(arg, responsehandle);
     } else if (raw_std_string_equals(method, "webSetDelegates")) {

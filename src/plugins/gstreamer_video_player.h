@@ -213,6 +213,8 @@ int gstplayer_web_run_javascript(struct gstplayer *player, const char *source);
 /// On success, @done is called exactly once on the WebKit thread, after WebKit
 /// has been told to stop. It is not called if this returns an error.
 int gstplayer_web_stop_loading(struct gstplayer *player, void (*done)(void *userdata), void *userdata);
+/// Removes the website data of all web views; see webview_direct_clear_data.
+int gstplayer_web_clear_data(void (*done)(const char *error, void *userdata), void *userdata);
 int gstplayer_web_resize(struct gstplayer *player, int width, int height);
 int gstplayer_web_respond_to_handler(
     struct gstplayer *player,

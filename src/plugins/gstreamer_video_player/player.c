@@ -2014,6 +2014,11 @@ int gstplayer_web_stop_loading(struct gstplayer *player, void (*done)(void *user
     return webview_direct_stop_loading(player->webview_direct, done, userdata);
 }
 
+int gstplayer_web_clear_data(void (*done)(const char *error, void *userdata), void *userdata) {
+    ASSERT_NOT_NULL(done);
+    return webview_direct_clear_data(done, userdata);
+}
+
 int gstplayer_web_respond_to_handler(
     struct gstplayer *player,
     uint32_t call_id,

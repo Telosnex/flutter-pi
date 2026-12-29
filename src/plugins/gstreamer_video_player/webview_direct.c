@@ -1135,6 +1135,46 @@ int webview_direct_stop_loading(struct webview_direct *view, void (*done)(void *
     return 0;
 }
 
+struct clear_task {
+    void (*done)(const char *error, void *userdata);
+    void *userdata;
+};
+
+static void on_data_cleared(GObject *manager, GAsyncResult *result, void *userdata) {
+    struct clear_task *task = userdata;
+    GError *error = NULL;
+    if (webkit_website_data_manager_clear_finish(WEBKIT_WEBSITE_DATA_MANAGER(manager), result, &error)) {
+        task->done(NULL, task->userdata);
+    } else {
+        task->done(error != NULL ? error->message : "WebKit did not clear the website data", task->userdata);
+    }
+    g_clear_error(&error);
+    g_free(task);
+}
+
+static gboolean run_clear_task(void *userdata) {
+    // A timespan of 0 is all data, not only recent data.
+    webkit_website_data_manager_clear(
+        webkit_network_session_get_website_data_manager(shared.network_session),
+        WEBKIT_WEBSITE_DATA_ALL,
+        0,
+        NULL,
+        on_data_cleared,
+        userdata
+    );
+    return G_SOURCE_REMOVE;
+}
+
+int webview_direct_clear_data(void (*done)(const char *error, void *userdata), void *userdata) {
+    // Data of an earlier run is on disk even if this run opened no view.
+    if (!ensure_thread()) return EIO;
+    struct clear_task *task = g_new0(struct clear_task, 1);
+    task->done = done;
+    task->userdata = userdata;
+    g_main_context_invoke(shared.context, run_clear_task, task);
+    return 0;
+}
+
 int webview_direct_add_user_script(struct webview_direct *view, const char *source) {
     return queue_page_task(view, kAddUserScript, g_strdup(source), NULL);
 }
